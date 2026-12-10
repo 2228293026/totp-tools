@@ -19,6 +19,7 @@ public sealed partial class MainForm
     private sealed record GptRow(string Email, string Plan, string Expiry, string AccessToken, string RefreshToken);
 
     private readonly List<GptRow> _gptRows = [];
+    private Task<string?>? _retainedLoginBrowser;
 
     /// <summary>
     /// Signs in every pasted account, one at a time, and reports what worked.
@@ -26,8 +27,15 @@ public sealed partial class MainForm
     /// needs a human to answer a mailed code, so running them at once would just
     /// put several windows on top of each other.
     /// </summary>
-    private async Task RunChatGptAsync()
+    private async Task RunChatGptAsync(bool useTemporaryBrowser, CancellationToken ct)
     {
+        if (_retainedLoginBrowser is { IsCompleted: false })
+        {
+            SetStatus("上次登录的浏览器仍开着，请关闭后重试");
+            return;
+        }
+        _retainedLoginBrowser = null;
+
         var lines = _gptIn.Lines
             .Select(x => x.Trim())
             .Where(x => x.Length > 0)
@@ -44,7 +52,10 @@ public sealed partial class MainForm
         _gptOut.Clear();
 
         var profileDir = Path.Combine(AppContext.BaseDirectory, "browser-profile");
-        var login = new ChatGptLogin(profileDir, SetStatus);
+        IProgress<string> progress = new Progress<string>(SetStatus);
+        var login = new ChatGptLogin(profileDir, progress.Report, useTemporaryProfile: useTemporaryBrowser);
+        string? unremovedProfile = null;
+        string? timeoutError = null;
         var ok = 0;
 
         for (var i = 0; i < lines.Count; i++)
@@ -57,13 +68,20 @@ public sealed partial class MainForm
             }
 
             SetStatus($"({i + 1}/{lines.Count}) 正在登录 {account.Email}…");
-            Application.DoEvents();
-
-            var result = await login.SignInAsync(account, TimeSpan.FromMinutes(5));
+            var result = await login.SignInAsync(account, TimeSpan.FromMinutes(5), ct);
+            if (ct.IsCancellationRequested) return;
+            unremovedProfile = result.UnremovedProfileDirectory ?? unremovedProfile;
 
             if (!result.Ok || result.Token is null)
             {
                 AddGptRow(new GptRow(account.Email, "失败", result.Error, "", ""));
+                if (result.RetainedBrowserExit is not null)
+                {
+                    _retainedLoginBrowser = result.RetainedBrowserExit;
+                    timeoutError = result.Error;
+                    break;
+                }
+
                 continue;
             }
 
@@ -80,9 +98,23 @@ public sealed partial class MainForm
         // import field expects.
         _gptOut.Lines = _gptRows.Where(r => r.AccessToken.Length > 0).Select(r => r.AccessToken).ToArray();
 
-        SetStatus(ok == lines.Count
+        var status = ok == lines.Count
             ? $"{ok} 个账号全部取到 Token"
-            : $"{ok}/{lines.Count} 个账号取到 Token，其余见表格里的原因");
+            : $"{ok}/{lines.Count} 个账号取到 Token，其余见表格里的原因";
+        if (timeoutError is not null)
+            status = $"{ok}/{lines.Count} 个账号取到 Token；{timeoutError}。重试前请手动关闭浏览器。";
+
+        SetStatus(unremovedProfile is null ? status : $"{status}；临时目录未能清理：{unremovedProfile}");
+
+        if (_retainedLoginBrowser is { } browserExit)
+            _ = ReportRetainedProfileCleanupAsync(browserExit);
+
+        async Task ReportRetainedProfileCleanupAsync(Task<string?> browserExit)
+        {
+            var leftover = await browserExit;
+            if (leftover is not null && !IsDisposed && ReferenceEquals(_retainedLoginBrowser, browserExit))
+                SetStatus($"临时目录未能清理：{leftover}");
+        }
     }
 
     /// <summary>
@@ -165,7 +197,7 @@ public sealed partial class MainForm
     private void RunChatGptBlank()
     {
         _gptIn.Clear();
-        RunChatGptAsync().GetAwaiter().GetResult();
+        RunChatGptAsync(useTemporaryBrowser: false, CancellationToken.None).GetAwaiter().GetResult();
     }
 
     /// <summary>

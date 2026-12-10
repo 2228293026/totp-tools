@@ -334,9 +334,19 @@ public sealed partial class MainForm : Form
 
         AddFullWidth(layout, _gptIn);
 
-        var run = Action("登录并取 Token", async (_, _) => await RunChatGptAsync());
-        var refresh = Action("用 refresh_token 续期", async (_, _) => await RunRefreshAsync());
-        layout.Controls.Add(Row(run, refresh));
+        var temporaryBrowser = new CheckBox
+        {
+            Text = "使用临时浏览器",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+        };
+        var actions = Row();
+        actions.Controls.AddRange([
+            Action("登录并取 Token", HandleLogin),
+            Action("用 refresh_token 续期", HandleRefresh),
+            temporaryBrowser,
+        ]);
+        layout.Controls.Add(actions);
 
         ConfigureGrid(_gptGrid, ("账号", 210), ("方案", 90), ("过期时间", 140), ("Token", 330));
         _gptGrid.Height = 150;
@@ -348,6 +358,42 @@ public sealed partial class MainForm : Form
 
         AddFullWidth(layout, _gptOut);
         return page;
+
+        async void HandleLogin(object? sender, EventArgs e)
+        {
+            var useTemporaryBrowser = temporaryBrowser.Checked;
+            using var cancellation = new CancellationTokenSource();
+            var closeRequested = false;
+            actions.Enabled = false;
+            if (useTemporaryBrowser)
+                FormClosing += CancelLoginBeforeClose;
+
+            try
+            {
+                await RunChatGptAsync(useTemporaryBrowser, cancellation.Token);
+            }
+            finally
+            {
+                FormClosing -= CancelLoginBeforeClose;
+                actions.Enabled = true;
+                if (closeRequested) Close();
+            }
+
+            void CancelLoginBeforeClose(object? sender, FormClosingEventArgs e)
+            {
+                if (e.CloseReason != CloseReason.UserClosing) return;
+                e.Cancel = true;
+                closeRequested = true;
+                cancellation.Cancel();
+            }
+        }
+
+        async void HandleRefresh(object? sender, EventArgs e)
+        {
+            actions.Enabled = false;
+            try { await RunRefreshAsync(); }
+            finally { actions.Enabled = true; }
+        }
     }
 
     private static void ConfigureGrid(DataGridView grid, params (string Header, int Width)[] columns)

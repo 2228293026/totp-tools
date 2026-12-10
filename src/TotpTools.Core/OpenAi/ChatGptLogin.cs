@@ -1,6 +1,8 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -19,23 +21,31 @@ namespace TotpTools.OpenAi;
 /// front of the user to finish. The token is read from the app's own session
 /// endpoint once sign-in actually completed.
 ///
-/// Nothing is installed and nothing is extracted to %TEMP%: Edge is already on
-/// Windows, and the browser profile lives in the app's own folder.
+/// Uses the installed Edge or Chrome. The browser profile can be reused or
+/// created in the system temporary directory for each sign-in.
 /// </summary>
 public sealed class ChatGptLogin
 {
     private readonly int _port;
     private readonly string _profileDir;
     private readonly Action<string> _log;
+    private readonly bool _useTemporaryProfile;
 
-    public ChatGptLogin(string profileDir, Action<string>? log = null, int port = 9333)
+    public ChatGptLogin(string profileDir, Action<string>? log = null, int port = 9333,
+        bool useTemporaryProfile = false)
     {
         _profileDir = profileDir;
         _log = log ?? (_ => { });
         _port = port;
+        _useTemporaryProfile = useTemporaryProfile;
     }
 
-    public sealed record LoginResult(bool Ok, TokenDetails? Token, string Error);
+    public sealed record LoginResult(bool Ok, TokenDetails? Token, string Error)
+    {
+        public string? UnremovedProfileDirectory { get; init; }
+        // Completes after a browser left open on timeout exits, returning any uncleared profile.
+        public Task<string?>? RetainedBrowserExit { get; init; }
+    }
 
     /// <summary>Where Edge and Chrome normally live; first one that exists wins.</summary>
     private static string? FindBrowser()
@@ -67,84 +77,226 @@ public sealed class ChatGptLogin
         var browser = FindBrowser();
         if (browser is null) return new LoginResult(false, null, "找不到 Edge 或 Chrome");
 
-        Directory.CreateDirectory(_profileDir);
-        _log("启动浏览器…");
-
-        using var process = StartBrowser(browser);
-        var client = new CdpClient();
+        string? temporaryProfile = null;
+        string? unremovedProfile = null;
+        Process? process = null;
+        Task<string?>? retainedBrowserExit = null;
+        var timedOut = false;
+        LoginResult result;
         try
         {
-            await client.ConnectAsync(_port, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (!_useTemporaryProfile && IPGlobalProperties.GetIPGlobalProperties()
+                .GetActiveTcpListeners().Any(endpoint => endpoint.Port == _port))
+            {
+                return new LoginResult(false, null, "浏览器端口已被占用，请关闭上一次登录的浏览器后重试");
+            }
+
+            if (_useTemporaryProfile)
+                temporaryProfile = Directory.CreateTempSubdirectory("TotpTools-ChatGpt-").FullName;
+
+            var profileDir = temporaryProfile ?? Directory.CreateDirectory(_profileDir).FullName;
+            _log("启动浏览器…");
+            process = StartBrowser(browser, profileDir, temporaryProfile is null ? _port : 0);
+
+            var port = temporaryProfile is null
+                ? _port
+                : await WaitForBrowserPortAsync(process, temporaryProfile, ct).ConfigureAwait(false);
+
+            using var client = new CdpClient();
+            await client.ConnectAsync(port, ct).ConfigureAwait(false);
             _log("浏览器已连接");
-
-            // Open the sign-in page and wait for the form the app renders.
-            await client.NavigateAsync("https://chatgpt.com/auth/login", ct).ConfigureAwait(false);
-            if (!await client.WaitForAsync("input[name=username]", TimeSpan.FromSeconds(60), ct).ConfigureAwait(false))
-                return new LoginResult(false, null, "登录页没有出现邮箱输入框");
-
-            _log("填写邮箱…");
-            await client.TypeAsync("input[name=username]", account.Email, ct).ConfigureAwait(false);
-            await client.ClickAsync("button[type=submit]", ct).ConfigureAwait(false);
-
-            // OpenAI may go straight to a password field or offer it behind a link.
-            var next = await client.WaitForAsync(
-                "input[type=\"password\"], input[name=\"code\"]",
-                TimeSpan.FromSeconds(60), ct).ConfigureAwait(false);
-            if (!next) return new LoginResult(false, null, "邮箱提交后没有进入下一步");
-
-            if (!await client.ExistsAsync("input[type=\"password\"]", ct).ConfigureAwait(false))
-            {
-                _log("切换到密码登录…");
-                await client.ClickTextAsync("使用密码", ct).ConfigureAwait(false);
-                await client.WaitForAsync("input[type=\"password\"]", TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
-            }
-
-            if (await client.ExistsAsync("input[type=\"password\"]", ct).ConfigureAwait(false))
-            {
-                _log("填写密码…");
-                await client.TypeAsync("input[name=\"current-password\"], input[type=\"password\"]",
-                    account.Password, ct).ConfigureAwait(false);
-                await client.ClickAsync("button[type=submit]", ct).ConfigureAwait(false);
-                await Task.Delay(TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
-            }
-
-            // TOTP is filled automatically when the page asks for an authenticator
-            // code; a mailed code cannot be automated and is left to the user.
-            if (account.TotpSecret is { Length: > 0 } secret
-                && await client.PageMentionsAsync("验证器|authenticator|双重验证|two-factor", ct).ConfigureAwait(false)
-                && Base32.TryDecode(secret, out var key))
-            {
-                var code = TotpGenerator.Generate(key, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                _log($"填写 2FA 验证码 {code}…");
-                await client.TypeAsync("input[autocomplete=\"one-time-code\"], input[name=\"code\"]", code, ct)
-                            .ConfigureAwait(false);
-                await client.ClickAsync("button[type=submit]", ct).ConfigureAwait(false);
-            }
-
-            _log("等待登录完成（如需验证码，请在浏览器里输入）…");
-            return await WaitForSessionAsync(client, account, deadline, ct).ConfigureAwait(false);
+            result = await SignInInBrowserAsync(client, account, deadline, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is TimeoutException
+            || (ex is OperationCanceledException { InnerException: TimeoutException } && !ct.IsCancellationRequested))
+        {
+            timedOut = true;
+            var reason = ex is TimeoutException ? ex.Message : "连接浏览器超时";
+            result = new LoginResult(false, null, "等待超时：" + reason);
         }
         catch (OperationCanceledException)
         {
-            return new LoginResult(false, null, "已取消");
+            result = new LoginResult(false, null, "已取消");
         }
         catch (Exception ex)
         {
-            return new LoginResult(false, null, ex.GetType().Name + ": " + ex.Message);
+            result = new LoginResult(false, null, ex.GetType().Name + ": " + ex.Message);
         }
         finally
         {
-            client.Dispose();
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+            if (timedOut && process is not null)
+            {
+                retainedBrowserExit = CleanUpAfterBrowserExitAsync(process, temporaryProfile);
+            }
+            else
+            {
+                using (process)
+                {
+                    if (process is not null)
+                    {
+                        try
+                        {
+                            if (!process.HasExited) process.Kill(entireProcessTree: true);
+                            if (temporaryProfile is not null)
+                            {
+                                using var shutdown = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                                await process.WaitForExitAsync(shutdown.Token).ConfigureAwait(false);
+                            }
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception
+                            or OperationCanceledException or AggregateException)
+                        {
+                            // The browser may already have closed. Try removing its profile either way.
+                        }
+                    }
+                }
+
+                if (temporaryProfile is not null
+                    && !await TryRemoveTemporaryProfileAsync(temporaryProfile).ConfigureAwait(false))
+                {
+                    unremovedProfile = temporaryProfile;
+                }
+            }
+        }
+
+        return result with
+        {
+            UnremovedProfileDirectory = unremovedProfile,
+            RetainedBrowserExit = retainedBrowserExit,
+        };
+    }
+
+    private static async Task<string?> CleanUpAfterBrowserExitAsync(Process process, string? temporaryProfile)
+    {
+        using (process)
+        {
+            try
+            {
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
+                return temporaryProfile;
+            }
+        }
+
+        if (temporaryProfile is not null
+            && !await TryRemoveTemporaryProfileAsync(temporaryProfile).ConfigureAwait(false))
+        {
+            return temporaryProfile;
+        }
+
+        return null;
+    }
+
+    private async Task<LoginResult> SignInInBrowserAsync(
+        CdpClient client, CredentialLine account, TimeSpan deadline, CancellationToken ct)
+    {
+        // Open the sign-in page and wait for the form the app renders.
+        await client.NavigateAsync("https://chatgpt.com/auth/login", ct).ConfigureAwait(false);
+        if (!await client.WaitForAsync("input[name=username]", TimeSpan.FromSeconds(60), ct).ConfigureAwait(false))
+            throw new TimeoutException("登录页没有出现邮箱输入框");
+
+        _log("填写邮箱…");
+        await client.TypeAsync("input[name=username]", account.Email, ct).ConfigureAwait(false);
+        await client.ClickAsync("button[type=submit]", ct).ConfigureAwait(false);
+
+        // OpenAI may go straight to a password field or offer it behind a link.
+        var next = await client.WaitForAsync(
+            "input[type=\"password\"], input[name=\"code\"]",
+            TimeSpan.FromSeconds(60), ct).ConfigureAwait(false);
+        if (!next) throw new TimeoutException("邮箱提交后没有进入下一步");
+
+        if (!await client.ExistsAsync("input[type=\"password\"]", ct).ConfigureAwait(false))
+        {
+            _log("切换到密码登录…");
+            await client.ClickTextAsync("使用密码", ct).ConfigureAwait(false);
+            await client.WaitForAsync("input[type=\"password\"]", TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        }
+
+        if (await client.ExistsAsync("input[type=\"password\"]", ct).ConfigureAwait(false))
+        {
+            _log("填写密码…");
+            await client.TypeAsync("input[name=\"current-password\"], input[type=\"password\"]",
+                account.Password, ct).ConfigureAwait(false);
+            await client.ClickAsync("button[type=submit]", ct).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
+        }
+
+        // TOTP is filled automatically when the page asks for an authenticator
+        // code; a mailed code cannot be automated and is left to the user.
+        if (account.TotpSecret is { Length: > 0 } secret
+            && await client.PageMentionsAsync("验证器|authenticator|双重验证|two-factor", ct).ConfigureAwait(false)
+            && Base32.TryDecode(secret, out var key))
+        {
+            var code = TotpGenerator.Generate(key, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            _log($"填写 2FA 验证码 {code}…");
+            await client.TypeAsync("input[autocomplete=\"one-time-code\"], input[name=\"code\"]", code, ct)
+                        .ConfigureAwait(false);
+            await client.ClickAsync("button[type=submit]", ct).ConfigureAwait(false);
+        }
+
+        _log("等待登录完成（如需验证码，请在浏览器里输入）…");
+        return await WaitForSessionAsync(client, account, deadline, ct).ConfigureAwait(false);
+    }
+
+    private static async Task<int> WaitForBrowserPortAsync(Process process, string profileDir, CancellationToken ct)
+    {
+        // With port 0, Chromium writes the assigned port to its own profile.
+        var portFile = Path.Combine(profileDir, "DevToolsActivePort");
+        var timeout = Stopwatch.StartNew();
+        while (timeout.Elapsed < TimeSpan.FromSeconds(15))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (process.HasExited) throw new InvalidOperationException("浏览器在连接前已关闭");
+
+            try
+            {
+                var lines = await File.ReadAllLinesAsync(portFile, ct).ConfigureAwait(false);
+                if (lines.Length > 0 && int.TryParse(lines[0], out var port) && port is > 0 and <= 65535)
+                    return port;
+            }
+            catch (IOException)
+            {
+                // Chromium has not finished writing the port file yet.
+            }
+
+            await Task.Delay(100, ct).ConfigureAwait(false);
+        }
+
+        throw new TimeoutException("临时浏览器调试端口没有响应");
+    }
+
+    private static async Task<bool> TryRemoveTemporaryProfileAsync(string profileDir)
+    {
+        var timeout = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                Directory.Delete(profileDir, recursive: true);
+                return true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A Chromium child process can still be releasing file handles.
+                if (timeout.Elapsed >= TimeSpan.FromSeconds(3)) return false;
+                await Task.Delay(100).ConfigureAwait(false);
+            }
         }
     }
 
-    private Process StartBrowser(string browser)
+    private static Process StartBrowser(string browser, string profileDir, int port)
     {
         var args = new List<string>
         {
-            $"--remote-debugging-port={_port}",
-            $"--user-data-dir={_profileDir}",
+            $"--remote-debugging-port={port}",
+            $"--user-data-dir={profileDir}",
             "--no-first-run",
             "--no-default-browser-check",
             "--window-size=1180,860",
@@ -203,7 +355,7 @@ public sealed class ChatGptLogin
             }
         }
 
-        return new LoginResult(false, null, "等待超时：浏览器里的登录没有完成");
+        throw new TimeoutException("浏览器里的登录没有完成");
     }
 }
 
@@ -255,7 +407,7 @@ internal sealed class CdpClient : IDisposable
             catch (HttpRequestException ex) { last = ex; }
             await Task.Delay(250, ct).ConfigureAwait(false);
         }
-        throw last ?? new TimeoutException("浏览器调试端口没有响应");
+        throw new TimeoutException("浏览器调试端口没有响应", last);
     }
 
     private async Task<JsonElement?> SendAsync(string method, object? parameters, CancellationToken ct)
