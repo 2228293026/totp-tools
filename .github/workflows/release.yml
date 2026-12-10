@@ -4,9 +4,18 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish (for example, v1.0.2)
+        required: true
+        type: string
 
 permissions:
   contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
@@ -15,6 +24,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-dotnet@v5
@@ -28,11 +39,11 @@ jobs:
         shell: pwsh
         run: |
           ./Build-SingleExe.ps1
-          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $version = $env:RELEASE_TAG.Substring(1)
           $exe = Get-Item -LiteralPath './dist/TotpTools.exe'
           $productVersion = ($exe.VersionInfo.ProductVersion -split '\+', 2)[0]
           if ($productVersion -ne $version) {
-              throw "Executable version $productVersion does not match tag $env:GITHUB_REF_NAME."
+              throw "Executable version $productVersion does not match tag $env:RELEASE_TAG."
           }
           Rename-Item -LiteralPath $exe.FullName -NewName "TotpTools-$version.exe"
 
@@ -41,5 +52,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = $env:GITHUB_REF_NAME.Substring(1)
-          gh release create $env:GITHUB_REF_NAME "./dist/TotpTools-$version.exe" --repo $env:GITHUB_REPOSITORY --verify-tag --title "TotpTools $version" --notes-from-tag
+          $version = $env:RELEASE_TAG.Substring(1)
+          gh release create $env:RELEASE_TAG "./dist/TotpTools-$version.exe" --verify-tag --title "TotpTools $version" --notes-from-tag
