@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>TotpTools</RootNamespace>
+    <AssemblyName>TotpTools.Core</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- GDI+ (System.Drawing.Common) decodes uploaded images, and GDI+ is part
+         of Windows; the whole toolbox is Windows-only for that reason. -->
+    <SupportedOSPlatform>windows</SupportedOSPlatform>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
+    <PackageReference Include="ZXing.Net" Version="0.16.11" />
+  </ItemGroup>
+
+</Project>

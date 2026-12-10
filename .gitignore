@@ -1,0 +1,21 @@
+# .NET build outputs
+bin/
+obj/
+TestResults/
+/dist/
+/publish/
+
+# Local IDE settings
+.vs/
+*.user
+*.suo
+
+# Local environment settings
+.env
+.env.*
+!.env.example
+
+# Local sign-in data and token exports
+browser-profile/
+logintest.log
+chatgpt-tokens-*.txt
