@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using TotpTools.OpenAi;
 
 namespace TotpTools.Win;
@@ -27,7 +29,7 @@ public sealed partial class MainForm
     /// needs a human to answer a mailed code, so running them at once would just
     /// put several windows on top of each other.
     /// </summary>
-    private async Task RunChatGptAsync(bool useTemporaryBrowser, CancellationToken ct)
+    private async Task RunChatGptAsync(bool useTemporaryBrowser, bool useHttpLogin, CancellationToken ct)
     {
         if (_retainedLoginBrowser is { IsCompleted: false })
         {
@@ -47,13 +49,27 @@ public sealed partial class MainForm
             return;
         }
 
+        string? rememberError = null;
+        if (_rememberGptCredentials.Checked)
+        {
+            try
+            {
+                SaveRememberedGptCredentials(lines);
+            }
+            catch (Exception ex)
+            {
+                rememberError = $"本机账号密码保存失败：{ex.Message}";
+            }
+        }
+
         _gptGrid.Rows.Clear();
         _gptRows.Clear();
         _gptOut.Clear();
 
-        var profileDir = Path.Combine(AppContext.BaseDirectory, "browser-profile");
         IProgress<string> progress = new Progress<string>(SetStatus);
+        var profileDir = Path.Combine(AppContext.BaseDirectory, "browser-profile");
         var login = new ChatGptLogin(profileDir, progress.Report, useTemporaryProfile: useTemporaryBrowser);
+        var httpLogin = new ChatGptHttpLogin(progress.Report);
         string? unremovedProfile = null;
         string? timeoutError = null;
         var ok = 0;
@@ -68,7 +84,16 @@ public sealed partial class MainForm
             }
 
             SetStatus($"({i + 1}/{lines.Count}) 正在登录 {account.Email}…");
-            var result = await login.SignInAsync(account, TimeSpan.FromMinutes(5), ct);
+            ChatGptLogin.LoginResult result;
+            if (useHttpLogin)
+            {
+                var direct = await httpLogin.SignInAsync(account, ct);
+                result = new ChatGptLogin.LoginResult(direct.Ok, direct.Token, direct.Error);
+            }
+            else
+            {
+                result = await login.SignInAsync(account, TimeSpan.FromMinutes(5), ct);
+            }
             if (ct.IsCancellationRequested) return;
             unremovedProfile = result.UnremovedProfileDirectory ?? unremovedProfile;
 
@@ -103,6 +128,8 @@ public sealed partial class MainForm
             : $"{ok}/{lines.Count} 个账号取到 Token，其余见表格里的原因";
         if (timeoutError is not null)
             status = $"{ok}/{lines.Count} 个账号取到 Token；{timeoutError}。重试前请手动关闭浏览器。";
+        if (rememberError is not null)
+            status += $"；{rememberError}";
 
         SetStatus(unremovedProfile is null ? status : $"{status}；临时目录未能清理：{unremovedProfile}");
 
@@ -190,6 +217,72 @@ public sealed partial class MainForm
             : Color.Firebrick;
     }
 
+    private sealed record RememberedGptAccount(string? Email, string? Password);
+
+    private static string RememberedGptCredentialsPath
+        => Path.Combine(AppContext.BaseDirectory, "account-data", "credentials.dpapi");
+
+    private void LoadRememberedGptCredentials()
+    {
+        var path = RememberedGptCredentialsPath;
+        if (!File.Exists(path)) return;
+
+        try
+        {
+            var encrypted = File.ReadAllBytes(path);
+            var plain = ProtectedData.Unprotect(encrypted, optionalEntropy: null, DataProtectionScope.CurrentUser);
+            var accounts = JsonSerializer.Deserialize<RememberedGptAccount[]>(plain) ?? [];
+            var lines = accounts
+                .Where(account => !string.IsNullOrWhiteSpace(account.Email)
+                    && account.Email.Contains('@')
+                    && !string.IsNullOrEmpty(account.Password))
+                .Select(account => $"{account.Email}\t{account.Password}")
+                .ToArray();
+
+            if (lines.Length == 0) return;
+            _gptIn.Lines = lines;
+            SetStatus($"已从本机加密文件载入 {lines.Length} 个账号密码");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"本机账号密码读取失败：{ex.Message}");
+        }
+    }
+
+    private static void SaveRememberedGptCredentials(IEnumerable<string> lines)
+    {
+        var accounts = lines
+            .Select(line => CredentialLine.TryParse(line, out var account, out _) ? account : null)
+            .Where(account => account is not null)
+            .Select(account => new RememberedGptAccount(account!.Email, account.Password))
+            .ToArray();
+
+        if (accounts.Length == 0) return;
+
+        var path = RememberedGptCredentialsPath;
+        var directory = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(directory);
+
+        var plain = JsonSerializer.SerializeToUtf8Bytes(accounts);
+        var encrypted = ProtectedData.Protect(plain, optionalEntropy: null, DataProtectionScope.CurrentUser);
+        var temporaryPath = path + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllBytes(temporaryPath, encrypted);
+            File.Move(temporaryPath, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
+        }
+    }
+
+    private static void DeleteRememberedGptCredentials()
+    {
+        var path = RememberedGptCredentialsPath;
+        if (File.Exists(path)) File.Delete(path);
+    }
+
     /// <summary>
     /// The empty-input guard as the tab runs it, exposed so a self test can prove
     /// that pressing the button with nothing pasted never opens a browser.
@@ -197,7 +290,7 @@ public sealed partial class MainForm
     private void RunChatGptBlank()
     {
         _gptIn.Clear();
-        RunChatGptAsync(useTemporaryBrowser: false, CancellationToken.None).GetAwaiter().GetResult();
+        RunChatGptAsync(useTemporaryBrowser: false, useHttpLogin: false, CancellationToken.None).GetAwaiter().GetResult();
     }
 
     /// <summary>

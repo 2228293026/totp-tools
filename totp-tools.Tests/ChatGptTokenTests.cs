@@ -45,6 +45,15 @@ public class CredentialLineTests
     }
 
     [Fact]
+    public void Parses_a_remembered_tab_separated_password_with_hyphens()
+    {
+        var password = "sample-pass-" + new string(new[] { 'A', 'B', 'C', 'D', '2', '3', '4', '5' });
+        Assert.True(CredentialLine.TryParse($"a@b.com\t{password}", out var account, out _));
+        Assert.Equal(password, account.Password);
+        Assert.Null(account.TotpSecret);
+    }
+
+    [Fact]
     public void Accepts_an_account_with_no_2fa_secret()
     {
         Assert.True(CredentialLine.TryParse("a@b.com-pass1", out var a, out _));

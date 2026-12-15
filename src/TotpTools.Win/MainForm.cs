@@ -52,6 +52,13 @@ public sealed partial class MainForm : Form
     private readonly TextBox _gptIn = new() { Multiline = true, ScrollBars = ScrollBars.Vertical, Height = 120, Font = new Font("Consolas", 9) };
     private readonly TextBox _gptOut = new() { Multiline = true, ScrollBars = ScrollBars.Both, WordWrap = false, Height = 150, Font = new Font("Consolas", 9) };
     private readonly DataGridView _gptGrid = new() { ReadOnly = true, AllowUserToAddRows = false };
+    private readonly CheckBox _rememberGptCredentials = new()
+    {
+        Text = "记住账号密码（本机加密保存）",
+        AutoSize = true,
+        Checked = true,
+        Anchor = AnchorStyles.Left,
+    };
 
     private readonly System.Windows.Forms.Timer _tick = new() { Interval = 1000 };
 
@@ -65,6 +72,7 @@ public sealed partial class MainForm : Form
 
         BuildTabs();
         BuildStatusBar();
+        LoadRememberedGptCredentials();
 
         _digits.Items.AddRange(["6", "8"]);
         _digits.SelectedIndex = 0;
@@ -329,8 +337,8 @@ public sealed partial class MainForm : Form
         var page = Page("ChatGPT Token");
         var layout = CreatePageLayout(page);
 
-        layout.Controls.Add(Hint("每行一个账号，格式：账-密-2FA。点“登录并取 Token”会打开浏览器自动填账号密码；" +
-            "如果 OpenAI 要求邮箱验证码，在浏览器窗口里输入即可，这里会等它登录完成并把 access token 取回来。"));
+        layout.Controls.Add(Hint("每行一个账号，格式：账-密-2FA。默认使用浏览器登录；勾选“使用 HTTP 登录”后，会参考 GPT号池通过密码、TOTP 和 PKCE 直接获取 Token。" +
+            "浏览器方式可处理邮箱验证码，HTTP 方式遇到邮箱验证时会报告失败。"));
 
         AddFullWidth(layout, _gptIn);
 
@@ -340,11 +348,33 @@ public sealed partial class MainForm : Form
             AutoSize = true,
             Anchor = AnchorStyles.Left,
         };
+        var httpLogin = new CheckBox
+        {
+            Text = "使用 HTTP 登录（参考 GPT号池）",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+        };
+        _rememberGptCredentials.CheckedChanged += (_, _) =>
+        {
+            if (_rememberGptCredentials.Checked) return;
+
+            try
+            {
+                DeleteRememberedGptCredentials();
+                SetStatus("已关闭账号密码记忆，并删除本机保存的数据");
+            }
+            catch (Exception ex)
+            {
+                SetStatus($"删除本机保存的账号密码失败：{ex.Message}");
+            }
+        };
         var actions = Row();
         actions.Controls.AddRange([
             Action("登录并取 Token", HandleLogin),
             Action("用 refresh_token 续期", HandleRefresh),
             temporaryBrowser,
+            httpLogin,
+            _rememberGptCredentials,
         ]);
         layout.Controls.Add(actions);
 
@@ -362,6 +392,7 @@ public sealed partial class MainForm : Form
         async void HandleLogin(object? sender, EventArgs e)
         {
             var useTemporaryBrowser = temporaryBrowser.Checked;
+            var useHttpLogin = httpLogin.Checked;
             using var cancellation = new CancellationTokenSource();
             var closeRequested = false;
             actions.Enabled = false;
@@ -370,7 +401,7 @@ public sealed partial class MainForm : Form
 
             try
             {
-                await RunChatGptAsync(useTemporaryBrowser, cancellation.Token);
+                await RunChatGptAsync(useTemporaryBrowser, useHttpLogin, cancellation.Token);
             }
             finally
             {

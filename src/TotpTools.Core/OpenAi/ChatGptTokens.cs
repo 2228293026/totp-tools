@@ -33,38 +33,69 @@ public sealed class CredentialLine
         // Full-width and en dashes come from chat apps and spreadsheets.
         text = text.Replace('－', '-').Replace('–', '-').Replace('—', '-');
 
-        var fields = text.Split('-', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (fields.Length < 2)
-        {
-            // Some exports use a tab or colon instead. Accept those too.
-            fields = text.Split(['\t', ':'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            if (fields.Length < 2) { error = "缺少密码或分隔符，格式应为：账-密-2FA"; return false; }
-        }
-
         string email, password, secret;
-        if (fields.Length == 2)
+        var tab = text.IndexOf('\t');
+        if (tab >= 0)
         {
-            // No 2FA secret on this account.
-            email = fields[0];
-            password = fields[1];
-            secret = "";
-        }
-        else
-        {
-            email = fields[0];
-            secret = fields[^1];
+            // A tab explicitly separates email and password. This also lets
+            // locally remembered passwords contain any number of hyphens.
+            var fields = text.Split('\t', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (fields.Length < 2) { error = "缺少密码或分隔符，格式应为：账-密-2FA"; return false; }
 
-            // A 2FA secret is Base32: A-Z and 2-7, nothing else. When the last
-            // field cannot be a secret, the account simply has none and every
-            // remaining field belongs to the password.
-            if (!LooksLikeBase32(secret))
+            email = fields[0];
+            if (fields.Length == 2)
             {
-                password = string.Join('-', fields[1..]);
+                password = fields[1];
                 secret = "";
             }
             else
             {
-                password = string.Join('-', fields[1..^1]);
+                secret = fields[^1];
+                if (!LooksLikeBase32(secret))
+                {
+                    password = string.Join('-', fields[1..]);
+                    secret = "";
+                }
+                else
+                {
+                    password = string.Join('-', fields[1..^1]);
+                }
+            }
+        }
+        else
+        {
+            var fields = text.Split('-', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (fields.Length < 2)
+            {
+                // Some exports use a colon instead.
+                fields = text.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (fields.Length < 2) { error = "缺少密码或分隔符，格式应为：账-密-2FA"; return false; }
+            }
+
+            if (fields.Length == 2)
+            {
+                // No 2FA secret on this account.
+                email = fields[0];
+                password = fields[1];
+                secret = "";
+            }
+            else
+            {
+                email = fields[0];
+                secret = fields[^1];
+
+                // A 2FA secret is Base32: A-Z and 2-7, nothing else. When the last
+                // field cannot be a secret, the account simply has none and every
+                // remaining field belongs to the password.
+                if (!LooksLikeBase32(secret))
+                {
+                    password = string.Join('-', fields[1..]);
+                    secret = "";
+                }
+                else
+                {
+                    password = string.Join('-', fields[1..^1]);
+                }
             }
         }
 

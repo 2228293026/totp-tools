@@ -17,5 +17,6 @@ TestResults/
 
 # Local sign-in data and token exports
 browser-profile/
+account-data/
 logintest.log
 chatgpt-tokens-*.txt
