@@ -28,7 +28,7 @@ ChatGPT 登录默认使用程序旁的 `browser-profile/` 保存浏览器会话�
 
 登录超时会停止本次批量登录，浏览器窗口会保留。重新登录前请手动关闭该窗口；如使用临时浏览器，请保持 TotpTools 运行，以便浏览器关闭后清理临时配置。令牌续期不打开浏览器。导出的 Token 文件包含明文访问令牌。
 
-ChatGPT Token 页默认勾选「记住账号密码」，点击「登录并取 Token」时会把有效账号的邮箱和密码加密保存在程序目录旁的 `account-data/` 文件夹中。加密数据仅能由保存时的 Windows 用户账户解密，不会包含 2FA 密钥。取消勾选会删除已保存的账号密码。登录按钮旁的「使用 HTTP 登录（参考 GPT号池）」会用密码、TOTP 和 PKCE 直接完成 OpenAI 平台授权，并在写入结果前请求 Codex models 接口验证 access token。
+ChatGPT Token 页默认勾选「记住账号资料和 Token」。程序会将邮箱、密码、TOTP 密钥以及已取得的 access token 和可用的 refresh token 加密保存在运行目录旁的 `account-data/` 文件夹中。加密数据仅能由保存时的 Windows 用户账户解密。每次保存会按邮箱合并账号，保留本次输入之外的账号。取消勾选会删除本机保存的数据。启动时会恢复账号资料和已保存的 Token。登录按钮旁的「使用 HTTP 登录（参考 GPT号池）」会用密码、TOTP 和 PKCE 直接完成 OpenAI 平台授权，并在写入结果前请求 Codex models 接口验证 access token。
 
 ## 从源码构建
 

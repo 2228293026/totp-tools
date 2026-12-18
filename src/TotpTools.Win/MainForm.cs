@@ -54,7 +54,7 @@ public sealed partial class MainForm : Form
     private readonly DataGridView _gptGrid = new() { ReadOnly = true, AllowUserToAddRows = false };
     private readonly CheckBox _rememberGptCredentials = new()
     {
-        Text = "记住账号密码（本机加密保存）",
+        Text = "记住账号资料、2FA 和 Token（本机加密）",
         AutoSize = true,
         Checked = true,
         Anchor = AnchorStyles.Left,
@@ -361,11 +361,11 @@ public sealed partial class MainForm : Form
             try
             {
                 DeleteRememberedGptCredentials();
-                SetStatus("已关闭账号密码记忆，并删除本机保存的数据");
+                SetStatus("已关闭本机记忆，并删除保存的账号资料和 Token");
             }
             catch (Exception ex)
             {
-                SetStatus($"删除本机保存的账号密码失败：{ex.Message}");
+                SetStatus($"删除本机保存的数据失败：{ex.Message}");
             }
         };
         var actions = Row();

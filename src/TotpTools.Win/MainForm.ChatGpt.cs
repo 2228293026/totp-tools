@@ -58,7 +58,7 @@ public sealed partial class MainForm
             }
             catch (Exception ex)
             {
-                rememberError = $"本机账号密码保存失败：{ex.Message}";
+                rememberError = $"本机账号资料保存失败：{ex.Message}";
             }
         }
 
@@ -111,12 +111,24 @@ public sealed partial class MainForm
             }
 
             ok++;
-            AddGptRow(new GptRow(
+            var tokenRow = new GptRow(
                 result.Token.Email ?? account.Email,
                 result.Token.PlanType ?? "—",
                 result.Token.ExpiryText,
                 result.Token.AccessToken,
-                ""));
+                "");
+            AddGptRow(tokenRow);
+            if (_rememberGptCredentials.Checked)
+            {
+                try
+                {
+                    SaveRememberedGptToken(account.Email, tokenRow);
+                }
+                catch (Exception ex)
+                {
+                    rememberError ??= $"本机 Token 保存失败：{ex.Message}";
+                }
+            }
         }
 
         // Fill the plain-text box with one token per line, the shape the gateway
@@ -162,6 +174,20 @@ public sealed partial class MainForm
             return;
         }
 
+        List<RememberedGptAccount> rememberedAccounts = [];
+        string? rememberError = null;
+        if (_rememberGptCredentials.Checked)
+        {
+            try
+            {
+                rememberedAccounts = ReadRememberedGptAccounts();
+            }
+            catch (Exception ex)
+            {
+                rememberError = $"本机账号资料读取失败：{ex.Message}";
+            }
+        }
+
         _gptGrid.Rows.Clear();
         _gptRows.Clear();
         _gptOut.Clear();
@@ -174,13 +200,41 @@ public sealed partial class MainForm
             var line = lines[i];
             var email = "";
             var refresh = line;
+            var parsedAccount = CredentialLine.TryParse(line, out var account, out _);
 
-            // "邮箱-refresh" is accepted so a token keeps its owner visible.
-            var dash = line.IndexOf('-');
-            if (dash > 0 && line[..dash].Contains('@'))
+            if (parsedAccount && (line.Contains('\t') || account.TotpSecret is not null))
             {
-                email = line[..dash];
-                refresh = line[(dash + 1)..];
+                email = account.Email;
+                refresh = rememberedAccounts
+                    .FirstOrDefault(saved => string.Equals(saved.Email, email, StringComparison.OrdinalIgnoreCase))
+                    ?.RefreshToken ?? "";
+                if (refresh.Length == 0)
+                {
+                    AddGptRow(new GptRow(email, "失败", "没有保存的 refresh_token", "", ""));
+                    continue;
+                }
+            }
+            else
+            {
+                // "邮箱-refresh" is accepted so a token keeps its owner visible.
+                var dash = line.IndexOf('-');
+                if (dash > 0 && line[..dash].Contains('@'))
+                {
+                    email = line[..dash];
+                    refresh = line[(dash + 1)..];
+                }
+                else if (parsedAccount)
+                {
+                    email = account.Email;
+                    refresh = rememberedAccounts
+                        .FirstOrDefault(saved => string.Equals(saved.Email, email, StringComparison.OrdinalIgnoreCase))
+                        ?.RefreshToken ?? "";
+                    if (refresh.Length == 0)
+                    {
+                        AddGptRow(new GptRow(email, "失败", "没有保存的 refresh_token", "", ""));
+                        continue;
+                    }
+                }
             }
 
             SetStatus($"({i + 1}/{lines.Count}) 正在续期…");
@@ -193,18 +247,33 @@ public sealed partial class MainForm
             }
 
             ok++;
-            AddGptRow(new GptRow(
+            var tokenRow = new GptRow(
                 result.Token.Email ?? email,
                 result.Token.PlanType ?? "—",
                 result.Token.ExpiryText,
                 result.Token.AccessToken,
-                refresh));
+                refresh);
+            AddGptRow(tokenRow);
+            if (_rememberGptCredentials.Checked && !string.IsNullOrWhiteSpace(tokenRow.Email))
+            {
+                try
+                {
+                    SaveRememberedGptToken(email.Length > 0 ? email : tokenRow.Email, tokenRow);
+                }
+                catch (Exception ex)
+                {
+                    rememberError ??= $"本机 Token 保存失败：{ex.Message}";
+                }
+            }
         }
 
         _gptOut.Lines = _gptRows.Where(r => r.AccessToken.Length > 0).Select(r => r.AccessToken).ToArray();
-        SetStatus(ok == lines.Count
+        var status = ok == lines.Count
             ? $"{ok} 个 refresh_token 续期成功"
-            : $"{ok}/{lines.Count} 续期成功，失败原因见表格");
+            : $"{ok}/{lines.Count} 续期成功，失败原因见表格";
+        if (rememberError is not null)
+            status += $"；{rememberError}";
+        SetStatus(status);
     }
 
     private void AddGptRow(GptRow row)
@@ -217,7 +286,18 @@ public sealed partial class MainForm
             : Color.Firebrick;
     }
 
-    private sealed record RememberedGptAccount(string? Email, string? Password);
+    private sealed record RememberedGptAccount
+    {
+        public RememberedGptAccount() { }
+
+        public string? Email { get; init; }
+        public string? Password { get; init; }
+        public string? TotpSecret { get; init; }
+        public string? Plan { get; init; }
+        public string? Expiry { get; init; }
+        public string? AccessToken { get; init; }
+        public string? RefreshToken { get; init; }
+    }
 
     private static string RememberedGptCredentialsPath
         => Path.Combine(AppContext.BaseDirectory, "account-data", "credentials.dpapi");
@@ -229,36 +309,127 @@ public sealed partial class MainForm
 
         try
         {
-            var encrypted = File.ReadAllBytes(path);
-            var plain = ProtectedData.Unprotect(encrypted, optionalEntropy: null, DataProtectionScope.CurrentUser);
-            var accounts = JsonSerializer.Deserialize<RememberedGptAccount[]>(plain) ?? [];
+            var accounts = ReadRememberedGptAccounts();
             var lines = accounts
                 .Where(account => !string.IsNullOrWhiteSpace(account.Email)
                     && account.Email.Contains('@')
                     && !string.IsNullOrEmpty(account.Password))
-                .Select(account => $"{account.Email}\t{account.Password}")
+                .Select(account => string.IsNullOrWhiteSpace(account.TotpSecret)
+                    ? $"{account.Email}\t{account.Password}"
+                    : $"{account.Email}\t{account.Password}\t{account.TotpSecret}")
                 .ToArray();
 
-            if (lines.Length == 0) return;
-            _gptIn.Lines = lines;
-            SetStatus($"已从本机加密文件载入 {lines.Length} 个账号密码");
+            var tokenRows = accounts
+                .Where(account => !string.IsNullOrWhiteSpace(account.Email)
+                    && (!string.IsNullOrWhiteSpace(account.AccessToken)
+                        || !string.IsNullOrWhiteSpace(account.RefreshToken)))
+                .Select(account => new GptRow(
+                    account.Email!,
+                    account.Plan ?? "—",
+                    account.Expiry ?? "—",
+                    account.AccessToken ?? "",
+                    account.RefreshToken ?? ""))
+                .ToArray();
+
+            if (lines.Length == 0 && tokenRows.Length == 0) return;
+            if (lines.Length > 0)
+                _gptIn.Lines = lines;
+            foreach (var row in tokenRows)
+                AddGptRow(row);
+            _gptOut.Lines = tokenRows
+                .Where(row => row.AccessToken.Length > 0)
+                .Select(row => row.AccessToken)
+                .ToArray();
+            SetStatus($"已载入 {lines.Length} 个账号资料和 {tokenRows.Length} 个 Token 记录");
         }
         catch (Exception ex)
         {
-            SetStatus($"本机账号密码读取失败：{ex.Message}");
+            SetStatus($"本机账号资料读取失败：{ex.Message}");
         }
     }
 
     private static void SaveRememberedGptCredentials(IEnumerable<string> lines)
     {
-        var accounts = lines
+        var updates = lines
             .Select(line => CredentialLine.TryParse(line, out var account, out _) ? account : null)
             .Where(account => account is not null)
-            .Select(account => new RememberedGptAccount(account!.Email, account.Password))
+            .Select(account => new RememberedGptAccount
+            {
+                Email = account!.Email,
+                Password = account.Password,
+                TotpSecret = account.TotpSecret,
+            })
             .ToArray();
 
-        if (accounts.Length == 0) return;
+        if (updates.Length == 0) return;
 
+        var accounts = ReadRememberedGptAccounts();
+        foreach (var update in updates)
+        {
+            var index = accounts.FindIndex(account => string.Equals(
+                account.Email, update.Email, StringComparison.OrdinalIgnoreCase));
+            var previous = index >= 0 ? accounts[index] : null;
+            var merged = new RememberedGptAccount
+            {
+                Email = update.Email,
+                Password = update.Password,
+                TotpSecret = update.TotpSecret ?? previous?.TotpSecret,
+                Plan = previous?.Plan,
+                Expiry = previous?.Expiry,
+                AccessToken = previous?.AccessToken,
+                RefreshToken = previous?.RefreshToken,
+            };
+
+            if (index >= 0)
+                accounts[index] = merged;
+            else
+                accounts.Add(merged);
+        }
+
+        WriteRememberedGptAccounts(accounts);
+    }
+
+    private static void SaveRememberedGptToken(string email, GptRow row)
+    {
+        if (string.IsNullOrWhiteSpace(email)) return;
+
+        var accounts = ReadRememberedGptAccounts();
+        var index = accounts.FindIndex(account => string.Equals(
+            account.Email, email, StringComparison.OrdinalIgnoreCase));
+        var previous = index >= 0 ? accounts[index] : null;
+        var merged = new RememberedGptAccount
+        {
+            Email = previous?.Email ?? email,
+            Password = previous?.Password,
+            TotpSecret = previous?.TotpSecret,
+            Plan = row.Plan,
+            Expiry = row.Expiry,
+            AccessToken = row.AccessToken,
+            RefreshToken = string.IsNullOrWhiteSpace(row.RefreshToken)
+                ? previous?.RefreshToken
+                : row.RefreshToken,
+        };
+
+        if (index >= 0)
+            accounts[index] = merged;
+        else
+            accounts.Add(merged);
+
+        WriteRememberedGptAccounts(accounts);
+    }
+
+    private static List<RememberedGptAccount> ReadRememberedGptAccounts()
+    {
+        var path = RememberedGptCredentialsPath;
+        if (!File.Exists(path)) return [];
+
+        var encrypted = File.ReadAllBytes(path);
+        var plain = ProtectedData.Unprotect(encrypted, optionalEntropy: null, DataProtectionScope.CurrentUser);
+        return JsonSerializer.Deserialize<RememberedGptAccount[]>(plain)?.ToList() ?? [];
+    }
+
+    private static void WriteRememberedGptAccounts(List<RememberedGptAccount> accounts)
+    {
         var path = RememberedGptCredentialsPath;
         var directory = Path.GetDirectoryName(path)!;
         Directory.CreateDirectory(directory);
